@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Passport-style photo cropper (4:6, under 2 MB)</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e1116);--ink:light-dark(#111418,#e9edf2);--mut:light-dark(#5b6470,#9aa4b1);--line:light-dark(#d9dee4,#2a3038);--acc:#0a5cff}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:900px;margin:0 auto;padding:32px 16px 48px}
+h1{font-size:clamp(28px,5vw,40px);line-height:1.1;margin:0 0 8px}
+p{margin:0 0 16px;color:var(--mut)}
+#drop{display:block;border:2px dashed var(--line);border-radius:12px;padding:32px 16px;text-align:center;cursor:pointer}
+#drop.over{border-color:var(--acc)}
+#drop strong{color:var(--acc)}
+input[type=file]{position:absolute;left:-9999px}
+.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:24px;margin-top:24px;align-items:start}
+figure{margin:0}
+figure img{display:block;max-width:100%;max-height:420px;border-radius:8px;border:1px solid var(--line)}
+figcaption{font-size:14px;color:var(--mut);margin-top:6px}
+button{font:inherit;font-weight:600;background:var(--acc);color:#fff;border:0;border-radius:8px;padding:12px 20px;min-height:44px;cursor:pointer;margin-top:16px}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,#drop:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+#status{min-height:1.5em;margin-top:12px;font-size:15px}
+.err{color:#c0262d}
+</style>
+</head>
+<body>
+<main>
+<h1>Photo to 4:6 portrait, under 2 MB</h1>
+<p>Upload any photo (JPG, PNG, WebP or iPhone HEIC). It is straightened using its EXIF orientation, centre-cropped to a 4:6 portrait, compressed below 2 MB and ready to download. Everything runs in your browser; nothing is uploaded.</p>
+
+<label id="drop" for="file" tabindex="0"><strong>Choose a photo</strong> or drop it here</label>
+<input id="file" type="file" accept="image/*,.heic,.heif">
+<div id="status" role="status"></div>
+
+<div class="row" id="out" hidden>
+  <figure><img id="before" alt="Original upload"><figcaption id="beforeInfo"></figcaption></figure>
+  <figure><img id="after" alt="Cropped 4:6 result"><figcaption id="afterInfo"></figcaption>
+    <button id="dl" type="button" disabled>Download cropped photo</button></figure>
+</div>
+</main>
+
+<script>
+{
+const MAX_BYTES = 2 * 1024 * 1024;           // hard limit: under 2 MB
+const RATIO = 4 / 6;                         // width : height for portrait
+const MAX_LONG_EDGE = 3000;                  // cap resolution before compressing
+const $ = id => document.getElementById(id);
+const fmt = b => (b / 1024 / 1024).toFixed(2) + ' MB';
+let result = null, resultName = 'photo-4x6.jpg', beforeUrl = null, afterUrl = null;
+
+function status(msg, isErr) { $('status').textContent = msg; $('status').className = isErr ? 'err' : ''; }
+
+function isHeic(file) {
+  return /image\/hei[cf]/i.test(file.type) || /\.(heic|heif)$/i.test(file.name);
+}
+
+// Load heic2any only when needed (Chrome/Firefox cannot decode HEIC natively; Safari can).
+let heicLib = null;
+function loadHeic2any() {
+  if (heicLib) return heicLib;
+  heicLib = new Promise((res, rej) => {
+    const s = document.createElement('script');
+    s.src = 'https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js';
+    s.onload = () => res(window.heic2any);
+    s.onerror = () => rej(new Error('Could not load the HEIC decoder'));
+    document.head.appendChild(s);
+  });
+  return heicLib;
+}
+
+// Decode to an ImageBitmap with EXIF orientation applied, so sideways phone photos come out upright.
+async function decode(file) {
+  try {
+    return await createImageBitmap(file, { imageOrientation: 'from-image' });
+  } catch (e) {
+    if (!isHeic(file)) throw e;
+    const heic2any = await loadHeic2any();
+    const blob = await heic2any({ blob: file, toType: 'image/jpeg', quality: 0.95 });
+    return createImageBitmap(Array.isArray(blob) ? blob[0] : blob, { imageOrientation: 'from-image' });
+  }
+}
+
+// Largest centred 4:6 rectangle inside the image.
+function cropBox(w, h) {
+  let cw = w, ch = w / RATIO;
+  if (ch > h) { ch = h; cw = h * RATIO; }
+  return { sx: (w - cw) / 2, sy: (h - ch) / 2, cw, ch };
+}
+
+function toBlob(canvas, q) {
+  return new Promise(r => canvas.toBlob(r, 'image/jpeg', q));
+}
+
+// Render the crop, then lower JPEG quality and, if needed, resolution until it fits under 2 MB.
+async function cropAndCompress(bmp) {
+  const { sx, sy, cw, ch } = cropBox(bmp.width, bmp.height);
+  let scale = Math.min(1, MAX_LONG_EDGE / ch);
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const c = document.createElement('canvas');
+    c.width = Math.round(cw * scale);
+    c.height = Math.round(c.width / RATIO);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff';                       // PNG transparency becomes white, not black
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(bmp, sx, sy, cw, ch, 0, 0, c.width, c.height);
+    for (let q = 0.92; q >= 0.5; q -= 0.07) {
+      const blob = await toBlob(c, q);
+      if (blob && blob.size < MAX_BYTES) return { blob, w: c.width, h: c.height, q };
+    }
+    scale *= 0.8;                                  // still too big at lowest quality: shrink and retry
+  }
+  throw new Error('Could not get the image under 2 MB');
+}
+
+async function handle(file) {
+  if (!file) return;
+  if (!file.type.startsWith('image/') && !isHeic(file)) { status('That file is not an image.', true); return; }
+  $('dl').disabled = true; result = null;
+  status('Reading ' + file.name + ' (' + fmt(file.size) + ')…');
+  try {
+    const bmp = await decode(file);
+    if (beforeUrl) URL.revokeObjectURL(beforeUrl);
+    const preview = document.createElement('canvas');
+    const ps = Math.min(1, 1200 / Math.max(bmp.width, bmp.height));
+    preview.width = Math.round(bmp.width * ps); preview.height = Math.round(bmp.height * ps);
+    preview.getContext('2d').drawImage(bmp, 0, 0, preview.width, preview.height);
+    beforeUrl = URL.createObjectURL(await toBlob(preview, 0.85));
+    $('before').src = beforeUrl;
+    $('beforeInfo').textContent = 'Original: ' + bmp.width + ' × ' + bmp.height + ', ' + fmt(file.size);
+
+    status('Cropping to 4:6 and compressing…');
+    const r = await cropAndCompress(bmp);
+    bmp.close && bmp.close();
+    result = r.blob;
+    resultName = file.name.replace(/\.[^.]+$/, '') + '-4x6.jpg';
+    if (afterUrl) URL.revokeObjectURL(afterUrl);
+    afterUrl = URL.createObjectURL(result);
+    $('after').src = afterUrl;
+    $('afterInfo').textContent = 'Result: ' + r.w + ' × ' + r.h + ' (4:6), ' + fmt(result.size) + ', JPEG quality ' + Math.round(r.q * 100);
+    $('out').hidden = false;
+    $('dl').disabled = false;
+    status('Done. Your photo is ready to download.');
+  } catch (e) {
+    console.error(e);
+    status('Sorry, that image could not be processed: ' + e.message, true);
+  }
+}
+
+$('file').addEventListener('change', e => handle(e.target.files[0]));
+$('dl').addEventListener('click', () => {
+  if (!result) return;
+  const a = document.createElement('a');
+  a.href = afterUrl; a.download = resultName;
+  document.body.appendChild(a); a.click(); a.remove();
+});
+const drop = $('drop');
+drop.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); } });
+['dragenter', 'dragover'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach(t => drop.addEventListener(t, e => { e.preventDefault(); drop.classList.remove('over'); }));
+drop.addEventListener('drop', e => handle(e.dataTransfer.files[0]));
+}
+</script>
+</body>
+</html>
